@@ -1,0 +1,153 @@
+import { neon } from '@neondatabase/serverless';
+
+let sqlClient;
+let schemaReady = false;
+
+export function sql() {
+  const connection = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL;
+  if (!connection) {
+    throw new Error('DATABASE_URL is not configured.');
+  }
+
+  if (!sqlClient) {
+    sqlClient = neon(connection);
+  }
+
+  return sqlClient;
+}
+
+export async function ensureSchema() {
+  if (schemaReady) return;
+
+  await sql()`CREATE TABLE IF NOT EXISTS licenses (
+    id SERIAL PRIMARY KEY,
+    license_key TEXT NOT NULL UNIQUE,
+    duration_minutes INTEGER NOT NULL DEFAULT 0,
+    unlimited BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'new',
+    machine_id TEXT,
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    activated_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ,
+    last_seen_at TIMESTAMPTZ
+  )`;
+
+  await sql()`CREATE INDEX IF NOT EXISTS idx_licenses_key ON licenses (license_key)`;
+  await sql()`CREATE INDEX IF NOT EXISTS idx_licenses_status ON licenses (status)`;
+  await sql()`CREATE INDEX IF NOT EXISTS idx_licenses_machine ON licenses (machine_id)`;
+  schemaReady = true;
+}
+
+export function json(res, statusCode, body) {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(body));
+}
+
+export function ok(res, message = 'OK', extra = {}) {
+  json(res, 200, { ok: true, message, ...extra });
+}
+
+export function fail(res, statusCode, status, message, extra = {}) {
+  json(res, statusCode, { ok: false, status, message, ...extra });
+}
+
+export function normalizeKey(value = '') {
+  return String(value).replace(/\s+/g, '').trim().toUpperCase();
+}
+
+export function normalizeMachine(value = '') {
+  return String(value).trim().toLowerCase();
+}
+
+export function isMachineId(value) {
+  return /^[a-f0-9]{64}$/.test(value);
+}
+
+export function makeKey() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const parts = [];
+  for (let p = 0; p < 4; p++) {
+    let part = '';
+    for (let i = 0; i < 4; i++) {
+      part += chars[Math.floor(Math.random() * chars.length)];
+    }
+    parts.push(part);
+  }
+  return `YASHI-${parts.join('-')}`;
+}
+
+export function formatUtc(value) {
+  if (!value) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+export function durationText(minutes, unlimited) {
+  if (unlimited) return 'UNLIMITED';
+  let value = Math.max(0, Number(minutes) || 0);
+  if (value <= 0) return '-';
+
+  const days = Math.floor(value / 1440);
+  value %= 1440;
+  const hours = Math.floor(value / 60);
+  const mins = value % 60;
+  const parts = [];
+  if (days) parts.push(`${days}d`);
+  if (hours) parts.push(`${hours}h`);
+  if (mins) parts.push(`${mins}m`);
+  return parts.join(' ');
+}
+
+export function daysLeft(expiresAt, unlimited) {
+  if (unlimited) return 2147483647;
+  if (!expiresAt) return 0;
+  const date = expiresAt instanceof Date ? expiresAt : new Date(expiresAt);
+  const diff = date.getTime() - Date.now();
+  return Math.max(0, Math.ceil(diff / 86400000));
+}
+
+export function publicRow(row) {
+  const unlimited = Boolean(row.unlimited);
+  const status = String(row.status || '').toLowerCase();
+  return {
+    id: row.id,
+    license_key: row.license_key,
+    duration_minutes: row.duration_minutes,
+    duration_text: durationText(row.duration_minutes, unlimited),
+    unlimited,
+    status,
+    machine_id: row.machine_id || '',
+    machine_short: row.machine_id ? `${row.machine_id.slice(0, 10)}...${row.machine_id.slice(-6)}` : '-',
+    notes: row.notes || '',
+    created_at: formatUtc(row.created_at),
+    activated_at: formatUtc(row.activated_at),
+    expires_at: unlimited ? 'UNLIMITED' : formatUtc(row.expires_at),
+    last_seen_at: formatUtc(row.last_seen_at),
+    days_left: daysLeft(row.expires_at, unlimited)
+  };
+}
+
+export async function readBody(req) {
+  if (req.body && typeof req.body === 'object') return req.body;
+
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.from(chunk));
+  }
+
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text.trim()) return {};
+  return JSON.parse(text);
+}
+
+export function requirePassword(input) {
+  const expected = process.env.ADMIN_PASSWORD || '';
+  if (!expected) {
+    throw new Error('ADMIN_PASSWORD is not configured.');
+  }
+
+  return String(input.password || '') === expected;
+}
